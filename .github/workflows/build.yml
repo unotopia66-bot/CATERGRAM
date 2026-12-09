@@ -112,6 +112,7 @@ jobs:
           print("OK: server", host, port, "dc", dc, "| app", app_name, pkg)
           PYEOF
           python3 /tmp/patch.py
+          sed -i 's/abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"/abiFilters "arm64-v8a"/' TMessagesProj_AppStandalone/build.gradle
 
       - name: Replace icon
         run: |
