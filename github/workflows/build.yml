@@ -1,0 +1,179 @@
+name: Build my APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_host:
+        description: "IP или домен твоего сервера"
+        required: true
+      server_port:
+        description: "Порт сервера"
+        default: "2398"
+      app_name:
+        description: "Название приложения"
+        default: "My Chat"
+      app_package:
+        description: "Package (латиница, напр. com.mychat.app)"
+        default: "com.mychat.app"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK / NDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Get server key
+        run: |
+          curl -fsS --max-time 20 "http://${{ inputs.server_host }}:${{ inputs.server_port }}/owpengram/server-info" -o server-info.json \
+            || { echo "::error::Сервер не ответил на /owpengram/server-info. Проверь адрес, порт и что порт открыт из интернета."; exit 1; }
+          cat server-info.json
+
+      - name: Patch sources
+        env:
+          SERVER_HOST: ${{ inputs.server_host }}
+          SERVER_PORT: ${{ inputs.server_port }}
+          APP_NAME: ${{ inputs.app_name }}
+          APP_PACKAGE: ${{ inputs.app_package }}
+        run: |
+          cat > /tmp/patch.py <<'PYEOF'
+          import json, os, re, sys, glob
+          
+          host = os.environ["SERVER_HOST"].strip()
+          port = int(os.environ["SERVER_PORT"])
+          app_name = os.environ["APP_NAME"].strip()
+          pkg = os.environ["APP_PACKAGE"].strip()
+          info = json.load(open("server-info.json"))
+          pem = info["rsa_public_key_pem"].strip()
+          dc = int(info.get("dc_id") or 1)
+          
+          def sub(path, old, new, regex=False):
+              s = open(path, encoding="utf-8").read()
+              n = len(re.findall(old, s, re.S)) if regex else s.count(old)
+              if n != 1:
+                  sys.exit(f"Patch failed in {path}: anchor found {n} times: {old[:60]}")
+              s = re.sub(old, lambda m: new, s, flags=re.S) if regex else s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+          
+          J = lambda t: json.dumps(t, ensure_ascii=False)  # Java-safe string literal
+          
+          srv = "TMessagesProj/src/main/java/org/telegram/owpengram/OwpengramServers.java"
+          sub(srv, r'DEFAULT_HOST = "[^"]*";', f'DEFAULT_HOST = {J(host)};', True)
+          sub(srv, r'DEFAULT_PORT = \d+;', f'DEFAULT_PORT = {port};', True)
+          pem_java = " +\n        ".join(J(l + "\n") for l in pem.splitlines()[:-1]) + " +\n        " + J(pem.splitlines()[-1])
+          sub(srv, r'static final String OWPENGRAM_RSA_KEY =.*?-----END RSA PUBLIC KEY-----";',
+              "static final String OWPENGRAM_RSA_KEY =\n        " + pem_java + ";", True)
+          sub(srv, 's.name               = "OwpenGram";', f's.name               = {J(app_name)};')
+          sub(srv, 's.description        = "This is a test OwpenGram server.";', 's.description        = "";')
+          sub(srv, "s.mainDcId           = 1;", f"s.mainDcId           = {dc};")
+          sub(srv, "result.add(telegramServer());", "")
+          
+          sel = "TMessagesProj/src/main/java/org/telegram/ui/ServerSelectFragment.java"
+          sub(sel, "    private boolean destroyed;\n", """    private boolean destroyed;
+              private boolean autoJoined;
+          
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  if (!autoJoined) {
+                      autoJoined = true;
+                      joinServer(OwpengramServers.owpengramServer());
+                  }
+              }
+          """)
+          
+          sub("TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+              "return new IntroActivity();", "return new ServerSelectFragment();")
+          
+          esc = app_name.replace("&", "&amp;").replace("<", "&lt;").replace("'", "\\'").replace('"', '\\"')
+          sub("TMessagesProj/src/main/res/values/strings.xml",
+              r'<string name="AppName">[^<]*</string>', f'<string name="AppName">{esc}</string>', True)
+          
+          sub("gradle.properties", r"APP_PACKAGE=[^\n]*", f"APP_PACKAGE={pkg}", True)
+          print("OK: server", host, port, "dc", dc, "| app", app_name, pkg)
+          PYEOF
+          python3 /tmp/patch.py
+
+      - name: Replace icon
+        run: |
+          if [ ! -f icon.png ]; then echo "::warning::icon.png не найден в корне репозитория — иконка останется стандартной"; exit 0; fi
+          sudo apt-get install -y imagemagick > /dev/null
+          cat > /tmp/icons.sh <<'SHEOF'
+          set -e
+          SRC=icon.png
+          declare -A SZ=([mdpi]=48 [hdpi]=72 [xhdpi]=96 [xxhdpi]=144 [xxxhdpi]=192)
+          for f in $(find TMessagesProj/src/main/res TMessagesProj_AppStandalone/src/main/res \
+              -regextype posix-extended -regex '.*/mipmap-[a-z]+/ic_launcher(_round|_sa)?\.(png|webp)'); do
+            d=$(basename "$(dirname "$f")"); d=${d#mipmap-}; s=${SZ[$d]}
+            base="${f%.*}"; rm -f "$f"
+            if [[ "$base" == *_round ]]; then
+              convert "$SRC" -resize ${s}x${s}^ -gravity center -extent ${s}x${s} \
+                \( +clone -alpha transparent -fill white -draw "circle $((s/2)),$((s/2)) $((s/2)),0" \) \
+                -compose DstIn -composite "$base.png"
+            else
+              convert "$SRC" -resize ${s}x${s}^ -gravity center -extent ${s}x${s} "$base.png"
+            fi
+          done
+          rm -f TMessagesProj/src/main/res/mipmap-anydpi-v26/ic_launcher.xml \
+                TMessagesProj/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml \
+                TMessagesProj_AppStandalone/src/main/res/mipmap-anydpi-v26/ic_launcher_sa.xml
+          echo "icons replaced"
+          SHEOF
+          bash /tmp/icons.sh
+
+      - name: Keystore
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_PASS" ]; then echo "::error::Добавь секрет KEYSTORE_PASSWORD (Settings → Secrets and variables → Actions)"; exit 1; fi
+          mkdir -p TMessagesProj/config
+          if [ -f keystore.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -in keystore.enc -out TMessagesProj/config/release.keystore -pass env:KS_PASS
+          else
+            keytool -genkeypair -v -storetype PKCS12 -keystore TMessagesProj/config/release.keystore \
+              -alias mykey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=${{ inputs.app_name }}"
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in TMessagesProj/config/release.keystore -out /tmp/keystore.enc -pass env:KS_PASS
+            git config user.name "github-actions"; git config user.email "actions@github.com"
+            git stash -u -q
+            cp /tmp/keystore.enc keystore.enc
+            git add keystore.enc && git commit -m "Add encrypted keystore" && git push
+            git stash pop -q
+          fi
+
+      - name: Build APK
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone --no-daemon --stacktrace \
+            -PRELEASE_KEY_ALIAS=mykey -PRELEASE_KEY_PASSWORD="$KS_PASS" -PRELEASE_STORE_PASSWORD="$KS_PASS"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" "${{ inputs.app_package }}.apk"
+          gh release create "build-${{ github.run_number }}" "${{ inputs.app_package }}.apk" \
+            --title "${{ inputs.app_name }} build ${{ github.run_number }}" \
+            --notes "Сервер: ${{ inputs.server_host }}:${{ inputs.server_port }}"
